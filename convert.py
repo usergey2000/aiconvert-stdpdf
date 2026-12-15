@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Convert input PDF(s) into standard PDFs with extracted text and images,
-preserving the layout of the original pages.
+"""Convert input PDF(s) and image file(s) into standard PDFs with extracted
+text and images, preserving the layout of the original pages.
 
-For every page of the input PDF the script rebuilds a clean page in a new
+PDF input — for every page the script rebuilds a clean page in a new
 document, in z-order:
   1. vector decorations (lines, arrows, rectangles)  -> redrawn as paths
   2. embedded raster images (e.g. rack layout tables) -> re-embedded at
@@ -10,13 +10,28 @@ document, in z-order:
   3. text                                            -> re-rendered as native
      (selectable) text using base-14 fonts, original size/color/position
 
+Image input (PNG/JPG/TIFF scans, e.g. textbook pages) — each image becomes a
+one-page standard PDF:
+  1. the scan is embedded at full resolution, page sized from the image DPI
+     (metadata, or 150 dpi default for typical scans)
+  2. an invisible OCR text layer is added (tesseract via tesserocr,
+     rus+eng) so the text is selectable/searchable
+  3. plain-text extraction is written as a by-product
+
 Outputs, per input file:
   output/<name>.pdf       the standard PDF
-  output/<name>_text.txt  plain-text extraction (by-product)
+  output/<name>_text.txt  plain-text extraction (by-product, e-mails masked)
 
-Usage: python3 convert.py [PDF ...]   (default: input/*.pdf)
+Usage: python3 convert.py [FILE ...]
+       (default: input/*.pdf + input/*.png + input/*.jpg + input/*.tiff)
+
+Dependencies: PyMuPDF; for image input also tesserocr + tesseract language
+data (eng, rus) — searched in $TESSDATA_PREFIX, ./tessdata,
+~/.local/share/tessdata, /usr/share/tessdata.
 """
 
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +42,42 @@ except ImportError:  # older PyMuPDF
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = ROOT / "output"
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+OCR_CONF_MIN = 40          # tesseract word confidence threshold
+DEFAULT_SCAN_DPI = 150     # assumed dpi when image metadata has none
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_PLACEHOLDER = "<e-mail>"
+
+
+_EMBED_FONT_CANDIDATES = (
+    ("liberation", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf"),
+    ("dejavu", "/usr/share/fonts/dejavu/DejaVuSans.ttf"),
+)
+_embed_registered = set()
+
+
+def cp1252_only(text):
+    try:
+        text.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def resolve_font(page, text, base_name):
+    """Base-14 Helvetica (WinAnsi/cp1252) cannot encode Cyrillic & friends;
+    for such text embed a Unicode TTF (Liberation Sans = Helvetica metrics)."""
+    if cp1252_only(text):
+        return base_name
+    for name, path in _EMBED_FONT_CANDIDATES:
+        if os.path.isfile(path):
+            key = (id(page), name)
+            if key not in _embed_registered:
+                page.insert_font(fontname=name, fontfile=path)
+                _embed_registered.add(key)
+            return name
+    return base_name
 
 
 def color_int_to_rgb01(v):
@@ -114,7 +165,7 @@ def render_text(src_page, dst_page):
                 dst_page.insert_text(
                     fitz.Point(origin[0], origin[1]),
                     text,
-                    fontname=map_font(span),
+                    fontname=resolve_font(dst_page, text, map_font(span)),
                     fontsize=span.get("size", 10),
                     color=color_int_to_rgb01(span.get("color", 0)),
                 )
@@ -131,25 +182,139 @@ def convert(src_pdf, dst_pdf):
         render_text(src_page, dst_page)
     out.save(dst_pdf, garbage=3, deflate=True)
     text_path = dst_pdf.with_name(dst_pdf.stem + "_text.txt")
-    text_path.write_text("".join(page.get_text("text") for page in doc),
+    text_path.write_text(mask_emails("".join(page.get_text("text") for page in doc)),
                          encoding="utf-8")
     return doc.page_count, text_path
 
 
+def mask_emails(text):
+    """Anonymize e-mail addresses in committed text (CLAUDE.md: never commit
+    real logins, usernames, names, e-mails)."""
+    return EMAIL_RE.sub(EMAIL_PLACEHOLDER, text)
+
+
+def find_tessdata():
+    """Locate a tesseract language-data dir with eng+rus, or None."""
+    import os
+    candidates = []
+    env = os.environ.get("TESSDATA_PREFIX")
+    if env:
+        candidates.append(Path(env))
+    candidates += [
+        ROOT / "tessdata",
+        Path.home() / ".local" / "share" / "tessdata",
+        Path("/usr/share/tessdata"),
+    ]
+    for c in candidates:
+        if (c / "eng.traineddata").is_file() and (c / "rus.traineddata").is_file():
+            return c
+    return None
+
+
+def ocr_lines(img_path):
+    """OCR an image -> list of line dicts {x0, y_bottom, h, words} in pixels,
+    in reading order. Returns None if tesseract is unavailable or fails."""
+    try:
+        import tesserocr
+        from PIL import Image
+    except ImportError:
+        return None
+    tessdata = find_tessdata()
+    if tessdata is None:
+        return None
+    try:
+        api = tesserocr.PyTessBaseAPI(path=str(tessdata), lang="rus+eng")
+        api.SetImage(Image.open(img_path))
+        lines = {}
+        for r in api.GetTSVText(0).strip().splitlines()[1:]:
+            f = r.split("\t")
+            if len(f) != 12 or not f[11].strip() or float(f[10]) < OCR_CONF_MIN:
+                continue
+            key = (f[2], f[3], f[4])  # (block, paragraph, line) — reading order
+            L = lines.setdefault(key, {"words": [], "x0": 10**9,
+                                       "y_bottom": 0, "h": 0})
+            x, y, h = int(f[6]), int(f[7]), int(f[9])
+            L["words"].append(f[11])
+            L["x0"] = min(L["x0"], x)
+            L["y_bottom"] = max(L["y_bottom"], y + h)
+            L["h"] = max(L["h"], h)
+        return list(lines.values())
+    except Exception as e:  # OCR failure should not lose the whole conversion
+        print(f"  ! OCR failed, image-only PDF: {e}")
+        return None
+
+
+def convert_image(src_img, dst_pdf):
+    """Convert a scanned page image into a one-page standard PDF with an
+    invisible OCR text layer (image stays the visual source of truth)."""
+    from PIL import Image
+
+    im = Image.open(src_img)
+    w_px, h_px = im.size
+    dpi = None
+    try:
+        meta = im.info.get("dpi")
+        if meta:
+            dpi = float(meta[0])
+    except (TypeError, ValueError):
+        dpi = None
+    if not dpi or not (30 <= dpi <= 1200):
+        dpi = DEFAULT_SCAN_DPI
+    scale = 72.0 / dpi  # points per pixel
+
+    out = fitz.open()
+    page = out.new_page(width=w_px * scale, height=h_px * scale)
+    page.insert_image(page.rect, filename=str(src_img), keep_proportion=True)
+
+    lines = ocr_lines(src_img)
+    text_out = []
+    if lines is not None:
+        # Helvetica (base-14, WinAnsi) covers Cyrillic; invisible text layer.
+        # One text object per OCR line with a single shared baseline, so any
+        # viewer/text extractor rebuilds whole lines (not word-by-word).
+        for L in lines:
+            text = mask_emails(" ".join(L["words"]))
+            size = L["h"] * scale * 1.08  # box height -> Helvetica em
+            origin = fitz.Point(L["x0"] * scale,
+                                L["y_bottom"] * scale - 0.21 * size)
+            page.insert_text(origin, text,
+                             fontname=resolve_font(page, text, "helv"),
+                             fontsize=size, color=(0, 0, 0), render_mode=3)
+            text_out.append(text)
+    out.save(dst_pdf, garbage=3, deflate=True)
+
+    text_path = dst_pdf.with_name(dst_pdf.stem + "_text.txt")
+    text_path.write_text("\n".join(text_out) + "\n" if text_out
+                         else "(no OCR text layer — tesseract unavailable)\n",
+                         encoding="utf-8")
+    return len(text_out), text_path
+
+
 def main():
     args = sys.argv[1:]
-    inputs = [Path(a) for a in args] if args else sorted((ROOT / "input").glob("*.pdf"))
+    if args:
+        inputs = [Path(a) for a in args]
+    else:
+        inputs = sorted((ROOT / "input").glob("*.pdf"))
+        inputs += sorted(p for p in (ROOT / "input").iterdir()
+                         if p.suffix.lower() in IMAGE_EXTS)
     if not inputs:
-        print("no input PDFs found (expected input/*.pdf or paths as arguments)")
+        print("no input files found (expected input/*.pdf, input/*.png, ... "
+              "or paths as arguments)")
         return 1
     OUTPUT_DIR.mkdir(exist_ok=True)
     for src in inputs:
         if not src.is_file():
             print(f"skip (missing): {src}")
             continue
-        dst = OUTPUT_DIR / src.name
-        pages, text_path = convert(src, dst)
-        print(f"{src} -> {dst} ({pages} page(s)); text: {text_path}")
+        dst = OUTPUT_DIR / src.with_suffix(".pdf").name
+        if src.suffix.lower() in IMAGE_EXTS:
+            n_lines, text_path = convert_image(src, dst)
+            kind = "OCR text lines" if n_lines else "image-only (no OCR)"
+            print(f"{src} -> {dst} (1 page, {kind}: {n_lines}); text: {text_path}")
+        else:
+            pages, text_path = convert(src, dst)
+            print(f"{src} -> {dst} ({pages} page(s)); text: {text_path}")
     return 0
 
 
