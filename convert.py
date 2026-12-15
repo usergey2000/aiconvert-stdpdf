@@ -29,14 +29,20 @@ Outputs, per input file:
   output/<name>.pdf       the standard PDF
   output/<name>_text.txt  plain-text extraction (by-product, e-mails masked)
 
-Usage: python3 convert.py [FILE ...]
-       (default: input/*.pdf + input/*.png + input/*.jpg + input/*.tiff)
+Usage: ./convert.py [OPTIONS] [FILE ...]
+       (default input: input/*.pdf and image files in input/)
+       -o, --output FILE   output file for a single input (.pdf or .html)
+       --html              also write a self-contained .html version of each
+       --dpi N             assumed scan DPI when metadata has none (default 150)
 
 Dependencies: PyMuPDF; for image input also tesserocr + tesseract language
 data (eng, rus) — searched in $TESSDATA_PREFIX, ./tessdata,
 ~/.local/share/tessdata, /usr/share/tessdata.
 """
 
+import argparse
+import base64
+import html as html_mod
 import os
 import re
 import sys
@@ -201,21 +207,6 @@ def render_text(src_page, dst_page):
                 )
 
 
-def convert(src_pdf, dst_pdf):
-    doc = fitz.open(src_pdf)
-    out = fitz.open()
-    for src_page in doc:
-        dst_page = out.new_page(width=src_page.rect.width,
-                                height=src_page.rect.height)
-        render_drawings(src_page, dst_page)
-        render_images(doc, src_page, dst_page)
-        render_text(src_page, dst_page)
-    out.save(dst_pdf, garbage=3, deflate=True)
-    text_path = dst_pdf.with_name(dst_pdf.stem + "_text.txt")
-    text_path.write_text(mask_emails("".join(page.get_text("text") for page in doc)),
-                         encoding="utf-8")
-    return doc.page_count, text_path
-
 
 # ---------------------------------------------------------------------------
 # image (scan) input path
@@ -248,42 +239,232 @@ def ink_mask_of(im):
     return (np.abs(a - b).max(axis=2) > 45)
 
 
+def page_background(im):
+    """Uniform-page background colour (median of the corner patches)."""
+    import numpy as np
+    a = np.asarray(im)
+    p = np.concatenate([a[:24, :24].reshape(-1, 3), a[:24, -24:].reshape(-1, 3),
+                        a[-24:, :24].reshape(-1, 3), a[-24:, -24:].reshape(-1, 3)])
+    return np.median(p, axis=0).astype("uint8")
+
+
+def _row_bands(ink):
+    """Text-line bands from the ink row profile (threshold + close-gap merge).
+    More reliable than tesseract's line boxes, which fragment and duplicate.
+    Returns a list of [y0, y1] inclusive row spans, top to bottom."""
+    import numpy as np
+    ri = ink.sum(axis=1)
+    mx = int(ri.max()) if ri.size else 0
+    if mx == 0:
+        return []
+    thr = max(12, int(0.08 * mx))
+    text = ri >= thr
+    bands, inb = [], False
+    for y in range(len(ri)):
+        if text[y]:
+            if not inb:
+                s, inb = y, True
+        elif inb:
+            bands.append([s, y - 1]); inb = False
+    if inb:
+        bands.append([s, len(ri) - 1])
+    merged = []
+    for bd in bands:
+        if merged and bd[0] - merged[-1][1] <= 5:
+            merged[-1][1] = bd[1]
+        else:
+            merged.append(list(bd))
+    return merged
+
+
+def _dot_level(colink):
+    """Adaptive ink-per-column threshold separating dotted-leader marks (short)
+    from letters/digits (tall). A leader dot is well below the 90th percentile
+    of the line's non-empty columns."""
+    import numpy as np
+    nonz = colink[colink > 0]
+    if len(nonz) < 4:
+        return 5
+    return max(5, int(0.45 * float(np.percentile(nonz, 90))))
+
+
+def _title_end(colink, bx0, dot_max):
+    """Right edge of a line's title text. Walks right from the first word across
+    normal word-spaces; the first wide gap (>= min_width) is the dotted leader,
+    so the title ends just before it. Returns None when there is no such gap
+    (the whole line is title, or no leader)."""
+    Wd = len(colink)
+    min_width = max(30, int(0.04 * Wd))
+    textc = colink > max(dot_max * 1.2, dot_max + 2)
+    last = None
+    for i in range(bx0, Wd):
+        if textc[i]:
+            last = i
+        elif last is not None:
+            j = last + 1
+            while j < Wd and not textc[j]:
+                j += 1
+            if j - (last + 1) >= min_width:
+                return last + 1
+    return None
+
+
+def _ocr_tsv(img, tessdata, psm=None, whitelist=None, lang="rus+eng"):
+    import tesserocr
+    api = tesserocr.PyTessBaseAPI(path=str(tessdata), lang=lang)
+    if psm is not None:
+        api.SetPageSegMode(psm)
+    if whitelist:
+        api.SetVariable("tessedit_char_whitelist", whitelist)
+    api.SetImage(img)
+    return api.GetTSVText(0).strip().splitlines()[1:]
+
+
+def _words_from_tsv(tsv, ox=0, oy=0):
+    """Parse a TSV body into word dicts, offsetting boxes by (ox, oy)."""
+    words, seen = [], set()
+    for r in tsv:
+        f = r.split("\t")
+        if len(f) != 12:
+            continue
+        text = f[11].strip()
+        if not text:
+            continue
+        conf = float(f[10])
+        dotlike = bool(DOT_WORD_RE.fullmatch(text))
+        if conf < OCR_CONF_MIN and not dotlike:
+            continue
+        x, y, w, h = int(f[6]), int(f[7]), int(f[8]), int(f[9])
+        key = (x, y, w, h, text)
+        if key in seen:
+            continue
+        seen.add(key)
+        words.append({
+            "x": x + ox, "y": y + oy, "w": w, "h": h,
+            "conf": conf, "text": text,
+            "order": (int(f[2]), int(f[3]), int(f[4]), int(f[5])),
+        })
+    return words
+
+
+def _line_words(imrgb, ink, tessdata, W, H, y0, y1, tess_words):
+    """OCR one visual line. If it carries a dotted leader, the title and the
+    page number are OCR'd as isolated crops (far cleaner than the dotted line
+    as a whole); otherwise tesseract's own words for the line are kept. The
+    number is read with a digits-only whitelist; a short mark in the number
+    column with no digits is a dash (a section that shares its chapter's
+    page). Returns (words, leader_region); leader_region is the (x0, x1) dot
+    span or None when the line has no leader."""
+    import numpy as np
+    NUM_X = int(0.85 * W)               # page-number column starts here
+    pad = 8                             # small vertical pad (PSM7 is pad-sensitive)
+    arange_W = np.arange(W)
+    row = ink[y0:y1 + 1, :]
+    colsum = row.sum(axis=0)
+    cols = np.nonzero(colsum > 0)[0]
+    if len(cols) == 0:
+        return [], None
+    bx0, bx1 = int(cols.min()), int(cols.max())
+    dot_max = _dot_level(colsum)
+    t_end = _title_end(colsum, bx0, dot_max)
+    if t_end is None or (bx1 - t_end) < 30:     # no dotted leader on this line
+        return tess_words, None
+    t_end = min(t_end, bx1)
+    right_cols = np.nonzero((arange_W >= NUM_X - 15) & (colsum > dot_max))[0]
+    n_x0 = int(right_cols.min()) if len(right_cols) else None
+    n_x1 = int(right_cols.max()) if len(right_cols) else None
+    leader_region = (t_end, n_x0) if (n_x0 is not None and n_x0 > t_end + 4) \
+        else (t_end, bx1) if t_end < bx1 - 4 else None
+    line_words = []
+    if t_end >= bx0 + 24:            # title region worth OCR-ing on its own
+        ox, oy = max(0, bx0 - 6), max(0, y0 - pad)
+        crop = imrgb.crop((ox, oy, min(W, t_end + 6), min(H, y1 + pad)))
+        line_words = _words_from_tsv(_ocr_tsv(crop, tessdata), ox=ox, oy=oy)
+    if n_x0 is not None:             # digits in the number column
+        crop = imrgb.crop((max(0, n_x0 - 6), max(0, y0 - pad),
+                           min(W, n_x1 + 8), min(H, y1 + pad)))
+        tsv = _ocr_tsv(crop, tessdata, psm=7, whitelist="0123456789", lang="eng")
+        num = "".join(re.findall(r"\d+", " ".join(
+            f[11] for r in tsv for f in [r.split("\t")] if len(f) == 12)))
+        mark = num if num else "—"  # a mark that is not digits -> dash
+        line_words.append({"x": n_x0, "y": y0, "w": max(1, n_x1 - n_x0 + 1),
+                           "h": y1 - y0 + 1, "conf": 100.0, "text": mark})
+    elif row[:, NUM_X - 15:NUM_X + 40].sum() >= 20:
+        # a short mark left of the number column (section shares its page)
+        dcols = np.nonzero(row[:, NUM_X - 15:NUM_X + 40].sum(axis=0) > 0)[0]
+        if len(dcols):
+            dx0 = NUM_X - 15 + int(dcols.min())
+            dx1 = NUM_X - 15 + int(dcols.max())
+            line_words.append({"x": dx0, "y": y0, "w": max(1, dx1 - dx0 + 1),
+                               "h": y1 - y0 + 1, "conf": 60.0, "text": "—"})
+    if not line_words:               # split failed — fall back to tesseract
+        return tess_words, leader_region
+    # TOC section markers: tesseract often misreads the § glyph as 5/S/$/`.
+    first = min(line_words, key=lambda w: w["x"])
+    m = re.match(r"^[§5Ss$`](\d+\.?)$", first["text"])
+    if m:
+        first["text"] = "§" + m.group(1)
+    line_words.sort(key=lambda w: w["x"])
+    return line_words, leader_region
+
+
 def ocr_words(im):
-    """OCR the (enhanced) image -> word dicts with TSV reading-order keys.
-    Returns (words, None) if tesseract is unavailable."""
+    """Leader-aware OCR -> (words, leader_mask) or None if tesseract is missing.
+
+    Visual line bands come from the ink row profile (clean, non-duplicating —
+    better than tesseract's boxes, which fragment TOC lines). For each band a
+    dotted TOC leader — which corrupts tesseract's whole-line read (garbled
+    titles, dropped page numbers) — is detected from the column profile; when
+    present the title and the page number are OCR'd as isolated crops. Bands
+    without a leader (dense justified text) keep tesseract's words in their
+    original reading order. Leader dots are returned as a mask so they are not
+    later mistaken for non-text graphics."""
     try:
-        import tesserocr
+        import numpy as np
+        import tesserocr  # noqa: F401
     except ImportError:
         return None
     tessdata = find_tessdata()
     if tessdata is None:
         return None
     try:
-        api = tesserocr.PyTessBaseAPI(path=str(tessdata), lang="rus+eng")
-        api.SetImage(im.convert("RGB"))
-        words, seen = [], set()
-        for r in api.GetTSVText(0).strip().splitlines()[1:]:
-            f = r.split("\t")
-            if len(f) != 12:
+        imrgb = im.convert("RGB")
+        W, H = imrgb.size
+        ink = ink_mask_of(imrgb)
+        tsv0 = _ocr_tsv(imrgb, tessdata)
+        words_all = _words_from_tsv(tsv0)   # tesseract words, in reading order
+        bands = _row_bands(ink)
+        leader = np.zeros_like(ink)
+        final = []
+        for bi, (y0, y1) in enumerate(bands):
+            # tesseract words whose vertical centre falls in this band
+            band_tess = [w for w in words_all
+                         if y0 - 4 <= w["y"] + w["h"] // 2 <= y1 + 4]
+            row = ink[y0:y1 + 1, :]
+            colsum = row.sum(axis=0)
+            cols = np.nonzero(colsum > 0)[0]
+            if len(cols) == 0:
                 continue
-            text = f[11].strip()
-            if not text:
-                continue
-            conf = float(f[10])
-            dotlike = bool(DOT_WORD_RE.fullmatch(text))
-            if conf < OCR_CONF_MIN and not dotlike:
-                continue
-            key = (f[6], f[7], f[8], f[9], text)
-            if key in seen:
-                continue
-            seen.add(key)
-            words.append({
-                "x": int(f[6]), "y": int(f[7]), "w": int(f[8]), "h": int(f[9]),
-                "conf": conf, "text": text,
-                "order": (int(f[2]), int(f[3]), int(f[4]), int(f[5])),
-            })
-        words.sort(key=lambda w: w["order"])
-        return words, None  # ink mask computed by the caller
+            bx0, bx1 = int(cols.min()), int(cols.max())
+            t_end = _title_end(colsum, bx0, _dot_level(colsum))
+            is_leader = (t_end is not None and (bx1 - t_end) >= 30
+                         and (y1 - y0) <= 44)   # a single line with a dotted run
+            if is_leader:
+                line_words, lreg = _line_words(imrgb, ink, tessdata, W, H,
+                                               y0, y1, band_tess)
+                if lreg is not None:
+                    leader[y0:y1 + 1, lreg[0]:lreg[1]] = True
+                line_words = sorted(line_words, key=lambda w: w["x"])
+            else:
+                # dense text / no leader: keep tesseract's reading order
+                line_words = sorted(band_tess, key=lambda w: w["order"])
+            for k, wd in enumerate(line_words):
+                wd2 = dict(wd)
+                wd2["order"] = (bi, 0, 0, k)
+                final.append(wd2)
+
+        final.sort(key=lambda w: w["order"])
+        return final, leader
     except Exception as e:  # OCR failure should not lose the whole conversion
         print(f"  ! OCR failed, image-only PDF: {e}")
         return None
@@ -403,7 +584,8 @@ def analyze_word(wd, arr, scale):
             "italic": italic, "color": color, "bg": bg, "size": size,
             "size_w": size_w,
             "ink_top": ink_top, "ink_left": ink_left,
-            "inktop_to_baseline_frac": (ascent - top) / 100.0, "score": best[0]}
+            "inktop_to_baseline_frac": (ascent - top) / 100.0,
+            "ascent_frac": ascent / 100.0, "score": best[0]}
 
 
 def content_components(mask, words):
@@ -479,29 +661,32 @@ def content_components(mask, words):
     return boxes
 
 
-def convert_image(src_img, dst_pdf, workdir):
+def convert_image(src_img, dst_pdf, workdir, html_path=None, dpi_override=None):
     """Convert a scanned page into a one-page standard PDF containing only
-    extracted text (same style/layout) + non-text graphic crops."""
+    extracted text (same style/layout) + non-text graphic crops. Optionally
+    also writes a self-contained HTML rendering (html_path)."""
     import numpy as np
     from PIL import Image
 
     im = Image.open(src_img).convert("RGB")
     w_px, h_px = im.size
-    dpi = None
-    try:
-        meta = im.info.get("dpi")
-        if meta:
-            dpi = float(meta[0])
-    except (TypeError, ValueError):
-        dpi = None
+    dpi = dpi_override
+    if not dpi:
+        try:
+            meta = im.info.get("dpi")
+            if meta:
+                dpi = float(meta[0])
+        except (TypeError, ValueError):
+            dpi = None
     if not dpi or not (30 <= dpi <= 1200):
         dpi = DEFAULT_SCAN_DPI
     scale = 72.0 / dpi  # points per pixel
 
     result = ocr_words(im)
-    words, ink = (result if result else ([], None))
-    if ink is None:
-        ink = ink_mask_of(im)
+    words, leader = (result if result else ([], None))
+    ink = ink_mask_of(im)
+    if leader is not None and leader.any():
+        ink = ink & ~leader  # dot leaders are text, not non-text graphics
 
     graphics = content_components(ink, words)
 
@@ -525,6 +710,7 @@ def convert_image(src_img, dst_pdf, workdir):
 
     # --- embed non-text graphics: full-res crops with the OCR'd text regions
     #     inpainted, so text lives only in the text layer (no doubled glyphs)
+    html_imgs = []  # base64 graphic records, when html_path is requested
     out = fitz.open()
     page = out.new_page(width=w_px * scale, height=h_px * scale)
     for gi, (gx0, gy0, gx1, gy1, _area) in enumerate(graphics):
@@ -539,6 +725,13 @@ def convert_image(src_img, dst_pdf, workdir):
             hy1 = min(cy1, wd["y"] + wd["h"] + 4) - cy0
             if hx1 > hx0 and hy1 > hy0:
                 crop[hy0:hy1, hx0:hx1] = info["bg"]
+        if html_path is not None:
+            html_imgs.append({
+                "type": "img",
+                "left": cx0 * scale, "top": cy0 * scale,
+                "width": (cx1 - cx0) * scale, "height": (cy1 - cy0) * scale,
+                "mime": "image/png", "data": _b64_png(crop),
+            })
         tmp = workdir / f"graphic_{gi:02d}.png"
         Image.fromarray(crop).save(tmp)
         page.insert_image(fitz.Rect(cx0 * scale, cy0 * scale,
@@ -548,6 +741,7 @@ def convert_image(src_img, dst_pdf, workdir):
     # --- render the extracted text (style-matched, colored, positioned)
     n_text = 0
     text_lines = []
+    html_texts = []  # positioned-span records, when html_path is requested
     for wd, info in analyzed:
         # line-consistent size, but never wider than the scan's footprint
         size = min(line_sizes.get(wd["order"][:3], info["size"]), info["size_w"])
@@ -564,6 +758,21 @@ def convert_image(src_img, dst_pdf, workdir):
         if not text_lines or text_lines[-1][0] != line_key:
             text_lines.append((line_key, []))
         text_lines[-1][1].append(text)
+        if html_path is not None:
+            html_texts.append({
+                "type": "text",
+                "left": info["ink_left"] * scale,
+                # align the span's ink top to the scan's ink top (line box sits
+                # above the ink by ascent - ink_top)
+                "top": info["ink_top"] * scale
+                       - (info["ascent_frac"] - info["inktop_to_baseline_frac"]) * size,
+                "size": size,
+                "text": text,
+                "family": info["fam"],
+                "bold": info["bold"],
+                "italic": info["italic"],
+                "color": _css_color(info["color"]),
+            })
 
     out.save(dst_pdf, garbage=3, deflate=True)
     text_path = dst_pdf.with_name(dst_pdf.stem + "_text.txt")
@@ -571,38 +780,230 @@ def convert_image(src_img, dst_pdf, workdir):
     text_path.write_text((body + "\n") if body
                          else "(no OCR text layer — tesseract unavailable)\n",
                          encoding="utf-8")
+    if html_path is not None:
+        write_html_document(Path(src_img).stem,
+                            [(w_px * scale, h_px * scale, html_imgs + html_texts)],
+                            Path(html_path))
     return n_text, len(graphics), text_path
 
 
-def main():
-    args = sys.argv[1:]
-    if args:
-        inputs = [Path(a) for a in args]
-    else:
-        inputs = sorted((ROOT / "input").glob("*.pdf"))
-        inputs += sorted(p for p in (ROOT / "input").iterdir()
-                         if p.suffix.lower() in IMAGE_EXTS)
+# ---------------------------------------------------------------------------
+# HTML output (self-contained: text as positioned spans, images as base64)
+# ---------------------------------------------------------------------------
+
+def _css_color(rgb01):
+    return "#%02x%02x%02x" % tuple(int(round(c * 255)) for c in rgb01)
+
+
+def _font_css(family, bold=False, italic=False):
+    fam = ("Liberation Serif, 'Times New Roman', Georgia, serif"
+           if family == "serif" else
+           "Liberation Sans, Arial, Helvetica, sans-serif")
+    parts = [f"font-family:{fam}"]
+    if bold:
+        parts.append("font-weight:700")
+    if italic:
+        parts.append("font-style:italic")
+    return ";".join(parts)
+
+
+def write_html_document(title, pages, dst_html):
+    """pages: list of (width_px, height_px, records); records: text/img dicts
+    with page-relative coordinates in CSS px. Writes one self-contained
+    .html file (no external assets)."""
+    import numpy as np  # noqa: F401  (records may carry numpy-free fields only)
+    chunks = [
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n",
+        f"<title>{html_mod.escape(title)}</title>\n<style>\n"
+        "body{margin:24px auto;background:#e8e8ee;font-size:14px;}\n"
+        ".page{position:relative;margin:0 auto 24px;background:#fff;\n"
+        "       overflow:hidden;box-shadow:0 1px 6px rgba(0,0,0,.25);}\n"
+        ".w{position:absolute;white-space:nowrap;line-height:1;}\n"
+        ".page img{position:absolute;}\n"
+        "</style>\n</head>\n<body>\n",
+    ]
+    for (w, h, records) in pages:
+        chunks.append(f'<div class="page" style="width:{int(w)}px;height:{int(h)}px">\n')
+        for r in sorted(records, key=lambda r: (r["type"] != "img", r.get("top", 0))):
+            if r["type"] == "img":
+                chunks.append(
+                    f'<img style="left:{r["left"]:.1f}px;top:{r["top"]:.1f}px;'
+                    f'width:{r["width"]:.1f}px;height:{r["height"]:.1f}px" '
+                    f'src="data:{r["mime"]};base64,{r["data"]}">\n')
+            else:
+                style = ("left:%.1fpx;top:%.1fpx;font-size:%.1fpx;%s;color:%s"
+                         % (r["left"], r["top"], r["size"],
+                            _font_css(r["family"], r.get("bold"), r.get("italic")),
+                            r["color"]))
+                chunks.append(f'<span class="w" style="{style}">'
+                              f'{html_mod.escape(r["text"])}</span>\n')
+        chunks.append("</div>\n")
+    chunks.append("</body>\n</html>\n")
+    dst_html.write_text("".join(chunks), encoding="utf-8")
+
+
+def _b64_png(arr):
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def pdf_to_html_pages(doc):
+    """Build (w, h, records) per page of a PDF source: vector text as
+    positioned spans (original font metrics, colors), raster images as
+    base64 PNGs at their original placement."""
+    pages = []
+    for src_page in doc:
+        w, h = src_page.rect.width, src_page.rect.height
+        records = []
+        for img in src_page.get_image_info(xrefs=True):
+            xref = img.get("xref")
+            if not xref:
+                continue
+            try:
+                info = doc.extract_image(xref)
+            except Exception:
+                continue
+            bbox = img["bbox"]
+            records.append({
+                "type": "img",
+                "left": bbox[0], "top": bbox[1],
+                "width": bbox[2] - bbox[0], "height": bbox[3] - bbox[1],
+                "mime": f"image/{info.get('ext', 'png').lower()}",
+                "data": base64.b64encode(info["image"]).decode("ascii"),
+            })
+        for block in src_page.get_text("dict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    text = span.get("text") or ""
+                    if not text.strip():
+                        continue
+                    bbox = span["bbox"]
+                    flags = int(span.get("flags", 0))
+                    records.append({
+                        "type": "text",
+                        "left": bbox[0], "top": bbox[1],
+                        "size": span.get("size", 10),
+                        "text": mask_emails(text),
+                        "family": "serif" if flags & 4 else "sans",
+                        "bold": bool(flags & 32),
+                        "italic": bool(flags & 2),
+                        "color": _css_color(color_int_to_rgb01(span.get("color", 0))),
+                    })
+        pages.append((w, h, records))
+    return pages
+
+
+def convert(src_pdf, dst_pdf, html_path=None):
+    doc = fitz.open(src_pdf)
+    out = fitz.open()
+    for src_page in doc:
+        dst_page = out.new_page(width=src_page.rect.width,
+                                height=src_page.rect.height)
+        render_drawings(src_page, dst_page)
+        render_images(doc, src_page, dst_page)
+        render_text(src_page, dst_page)
+    out.save(dst_pdf, garbage=3, deflate=True)
+    text_path = _text_byproduct(dst_pdf, doc)
+    if html_path is not None:
+        write_html_document(Path(src_pdf).stem, pdf_to_html_pages(doc), html_path)
+        print(f"  html: {html_path}")
+    return doc.page_count, text_path
+
+
+def _text_byproduct(dst, doc=None, body=None):
+    """Write the anonymized <name>_text.txt next to the output and return it."""
+    text_path = dst.with_name(dst.stem + "_text.txt")
+    if body is None:
+        body = mask_emails("".join(page.get_text("text") for page in doc))
+    text_path.write_text(body + "\n", encoding="utf-8")
+    return text_path
+
+
+def _default_inputs():
+    inputs = sorted((ROOT / "input").glob("*.pdf"))
+    inputs += sorted(p for p in (ROOT / "input").iterdir()
+                     if p.suffix.lower() in IMAGE_EXTS)
+    return inputs
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="convert.py",
+        description="Convert PDFs and scanned-page images (PNG/JPG/TIFF) into "
+                    "standard PDFs with extracted, selectable text and non-text "
+                    "images, preserving the original style and layout. "
+                    "Optionally writes a self-contained HTML rendering.")
+    ap.add_argument("files", nargs="*", type=Path,
+                    help="input PDF/image files (default: input/*.pdf and "
+                         "image files in input/)")
+    ap.add_argument("-o", "--output", type=Path, default=None,
+                    help="output file for a single input; use a .pdf or .html "
+                         "extension to choose the format (default: "
+                         "output/<name>.pdf)")
+    ap.add_argument("--html", action="store_true",
+                    help="also write a self-contained .html version of each "
+                         "input (text as styled spans, graphics as embedded "
+                         "images)")
+    ap.add_argument("--dpi", type=int, default=None,
+                    help="assumed scan DPI for image input without dpi "
+                         f"metadata (default: {DEFAULT_SCAN_DPI})")
+    args = ap.parse_args(argv)
+
+    inputs = [a for a in args.files] if args.files else _default_inputs()
     if not inputs:
         print("no input files found (expected input/*.pdf, input/*.png, ... "
               "or paths as arguments)")
         return 1
+    if args.output is not None and len(inputs) != 1:
+        ap.error("--output/-o requires exactly one input file")
+    if args.output is not None and args.output.suffix.lower() not in (
+            ".pdf", ".html"):
+        ap.error("output file must end in .pdf or .html")
+    # -o naming the .html file makes HTML the primary output (a PDF is still
+    # written next to it); otherwise the PDF is primary and --html adds one.
+    html_is_primary = args.output is not None and \
+        args.output.suffix.lower() == ".html"
+
     OUTPUT_DIR.mkdir(exist_ok=True)
     import tempfile
+    rc = 0
     with tempfile.TemporaryDirectory(prefix="aiconvert-") as td:
         workdir = Path(td)
         for src in inputs:
             if not src.is_file():
                 print(f"skip (missing): {src}")
+                rc = 1
                 continue
-            dst = OUTPUT_DIR / src.with_suffix(".pdf").name
-            if src.suffix.lower() in IMAGE_EXTS:
-                n_text, n_graph, text_path = convert_image(src, dst, workdir)
-                print(f"{src} -> {dst} (1 page, text words: {n_text}, "
-                      f"graphics: {n_graph}); text: {text_path}")
+            if args.output is not None:
+                if html_is_primary:
+                    html_path, pdf_path = args.output, args.output.with_suffix(".pdf")
+                else:
+                    pdf_path = args.output
+                    html_path = pdf_path.with_suffix(".html") if args.html else None
             else:
-                pages, text_path = convert(src, dst)
-                print(f"{src} -> {dst} ({pages} page(s)); text: {text_path}")
-    return 0
+                pdf_path = OUTPUT_DIR / (src.stem + ".pdf")
+                html_path = OUTPUT_DIR / (src.stem + ".html") if args.html else None
+            try:
+                if src.suffix.lower() in IMAGE_EXTS:
+                    n_text, n_graph, text_path = convert_image(
+                        src, pdf_path, workdir,
+                        html_path=html_path, dpi_override=args.dpi)
+                    primary = html_path if html_is_primary else pdf_path
+                    print(f"{src} -> {primary} (text words: {n_text}, "
+                          f"graphics: {n_graph}); text: {text_path}")
+                else:
+                    pages, text_path = convert(src, pdf_path, html_path=html_path)
+                    primary = html_path if html_is_primary else pdf_path
+                    print(f"{src} -> {primary} ({pages} page(s)); text: {text_path}")
+            except Exception as e:  # keep going with the remaining inputs
+                print(f"error converting {src}: {e}")
+                rc = 1
+    return rc
 
 
 if __name__ == "__main__":

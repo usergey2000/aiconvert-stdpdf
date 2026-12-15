@@ -1,5 +1,59 @@
 # Token & Activity Log
 
+## 2026-12-15 16:05 CST — executable CLI (-o / --html / --dpi) + README
+
+- **Model:** orcarouter/Qwen3.8-27B-Uncensored
+- **Task:** per user requests — (a) create a detailed README.md (description,
+  dependencies, installation, run options, examples); (b) make `convert.py`
+  executable; accept input files from the command line; add an option to
+  create HTML output; allow specifying the output file.
+- **Files modified:** `convert.py` (argparse CLI; `-o/--output` with .pdf/.html
+  primary-format selection; `--html` self-contained HTML renderer —
+  `write_html_document`, `pdf_to_html_pages`, `_b64_png`, `_css_color`,
+  `_font_css`; `convert()`/`convert_image()` gain `html_path` /
+  `dpi_override`; per-input error isolation; `analyze_word` returns
+  `ascent_frac` for HTML span placement); `README.md` (new);
+  `CHANGELOG.md` (new section); `output/history5grade-page-002.html`
+  (fresh render, tracked).
+- **Approximate size:** medium-large session (CLI + HTML pipeline + README +
+  re-testing). Exact token counts not captured (not read from CLI JSON / `/cost`).
+- **Verification:** `./convert.py --help` clean; CLI-input + `-o /tmp/x.pdf`
+  OK; `-o /tmp/x.html` OK (PDF written next to it); `--html` on page 002 OK;
+  HTML inspected — positioned styled spans (serif/sans, bold/italic, original
+  colors), embedded base64 graphics, no raw e-mails (masked); `py_compile` OK.
+- **Follow-up steps:** commit (code+docs, then fresh renders) and retag/push
+  `v01-00-00` per the established repo workflow.
+
+## 2026-12-15 14:38 CST — leader-aware OCR pass (dotted-leader / TOC lines)
+
+- **Model:** orcarouter/Qwen3.8-27B-Uncensored
+- **Task:** per user request, fix TOC (004) OCR where dotted leaders garble
+  tesseract (dropped words, "Глава 1…" → "1. RTE", missing page numbers).
+- **Files modified:** `convert.py` (`ocr_words` rewritten — row-profile line
+  bands, column-profile leader detection via `_dot_level`/`_title_end`,
+  title/number crop split in `_line_words`, digits-only-whitelist number read,
+  dash + `§`-marker normalization; removed obsolete `_find_leader_run`,
+  `_merge_boxes`, `detect_leader_mask`); `CHANGELOG.md` (new section);
+  re-rendered all three `output/` pages.
+- **Approach:** iterated several leader-detection variants (tesseract boxes +
+  merge; blank-leader whole-page; row-profile bands) and settled on row-profile
+  bands + column-profile leader + isolated title/number crops, which is clean
+  for the TOC and leaves dense justified text (003) on tesseract's reading
+  order. Number reads use a digits-only whitelist (PSM 7, small pad) — single
+  digits and 2-digit numbers now extract reliably; non-digit marks in the
+  number column become `—`.
+- **Approximate size:** large session — many measure/OCR/verify iterations on
+  the TOC scan plus re-verification of 002/003. Exact token counts not
+  captured (not read from CLI JSON / `/cost`).
+- **Verification:** TOC (004) now all 31 lines with clean titles, correct page
+  numbers (6…96) and the four `—` sections; 0 graphics (leader dots no longer
+  misclassified); cover (002) and copyright (003) re-rendered and visually
+  confirmed — no regression, e-mails masked (`<e-mail>`); `pdftotext`/PyMuPDF
+  extraction clean.
+- **Follow-up steps:** housekeeping (commits + retag) this step. Remaining
+  TOC OCR quirks are tesseract-bound (isolated `3`→`8`, `В`→`Bo`, `Г`→`` ` ``);
+  none affect the leader/number structure.
+
 ## 2026-12-15 04:20 CST — raster pipeline rework: extracted text + non-text graphics
 
 - **Model:** orcarouter/Qwen3.8-27B-Uncensored
