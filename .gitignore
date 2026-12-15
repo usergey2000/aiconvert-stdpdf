@@ -1,0 +1,8 @@
+# Per CLAUDE.md: never commit test or log folders/files.
+__pycache__/
+*.pyc
+*.log
+logs/
+test/
+tests/
+tmp/
