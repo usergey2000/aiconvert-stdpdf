@@ -1,5 +1,29 @@
 # Token & Activity Log
 
+## 2026-12-15 04:20 CST — raster pipeline rework: extracted text + non-text graphics
+
+- **Model:** orcarouter/Qwen3.8-27B-Uncensored
+- **Task:** per user spec, output PDFs must contain **only extracted text and
+  non-text images**, same style/layout as the scans (replaces the earlier
+  "full scan + invisible text layer" approach). Review + rework + re-verify.
+- **Files modified:** `convert.py` (image path rewritten: per-word template
+  style matching vs Liberation Serif/Sans × reg/bold/italic, scan-ink
+  geometry for position/size, local-bg color sampling, line-median sizing
+  with width cap, graphic crops with OCR'd text inpainted out);
+  `CHANGELOG.md` (raster section rewritten); re-rendered all `output/`.
+- **Approximate size:** large session — many render/measure/fix iterations on
+  the 3 textbook scans. Exact token counts not captured (not read from CLI
+  JSON / `/cost`).
+- **Verification:** cover (002): banner + white title + crimson titles + all
+  body text correct, no doubled glyphs; copyright page (003): full text with
+  correct bold/italic/serif, QR code as graphic, e-mail masked in text layer;
+  TOC (004): structure/numbers/teal headings OK — OCR-limited word drops on
+  dotted-leader lines (documented in CHANGELOG); metis PDF path unchanged and
+  re-verified; `pdftotext` + PyMuPDF extraction clean; no e-mails in any
+  output.
+- **Follow-up steps:** none blocking. Possible later: TOC OCR improvement
+  (leader-aware pass), higher-dpi source scans for better OCR accuracy.
+
 ## 2026-12-15 02:35 CST — test pipeline on input/*.png + publish repo
 
 - **Model:** orcarouter/Qwen3.8-27B-Uncensored

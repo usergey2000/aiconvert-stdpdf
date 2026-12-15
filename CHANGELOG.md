@@ -1,27 +1,42 @@
 # CHANGELOG
 
-## 2026-12-15 — Raster (scanned page) input: PNG/JPG/TIFF → standard PDF
+## 2026-12-15 — Raster input: extracted text + non-text graphics (final)
 
-- `convert.py` now accepts image inputs (e.g. `history5grade-page-00X.png`,
-  scanned textbook pages). Each image becomes a one-page standard PDF:
-  - scan embedded at full resolution, page sized from image DPI (metadata, or
-    150 dpi default for typical scans)
-  - invisible OCR text layer (tesseract via `tesserocr`, `rus+eng`; conf ≥ 40),
-    one text object per OCR line with a shared baseline so any viewer
-    rebuilds whole lines
-  - Unicode-safe fonts: base-14 Helvetica for cp1252 text, embedded
-    Liberation Sans (Helvetica metrics) for Cyrillic/other non-Latin — fixes
-    Cyrillic extraction (base-14 WinAnsi cannot encode it)
-  - e-mail addresses masked to `<e-mail>` in the text layer and text by-product
-    (CLAUDE.md anonymity rule); the scan image itself keeps the book's printed
-    content verbatim (it is the source material, layout must be preserved)
+`convert.py` accepts image inputs (e.g. `history5grade-page-00X.png`, scanned
+textbook pages). Each image becomes a one-page standard PDF containing **only
+extracted text and non-text images**, in the same style and layout as the scan:
+
+- **Text** — tesseract OCR (`tesserocr`, `rus+eng`; conf ≥ 40, dotted-leader
+  tokens kept). Every word is then *re-rendered* as native text with its
+  original position/size recovered from the scan's actual ink geometry
+  (not the padded OCR box):
+  - font family + weight + slant by template matching the word against
+    rendered candidates (Liberation Serif/Sans × Regular/Bold/Italic/BoldItalic,
+    IoU on normalized masks) — recovers serif body, bold headings, italics,
+    sans display titles
+  - size = scan ink height (line-median for consistency), capped by scan ink
+    width so rendered words never overflow their original footprint
+  - color sampled from high-contrast scan pixels with local-background
+    subtraction — white titles on the red banner, crimson display text and
+    teal headings all come out in their original colors
+- **Non-text graphics** — ink regions not covered by word boxes are
+  component-labeled, proximity-merged, and embedded at full resolution as
+  image crops (banner, QR code, logos); OCR'd word regions are inpainted
+  (local background) out of the crops, so text lives only in the text layer
+- Unicode-safe embedding (Liberation TTFs); base-14 Helvetica on the PDF path
+- e-mail addresses masked to `<e-mail>` in both the text layer and the
+  text by-product (anonymity rule); the scan's printed book content is the
+  source material and is preserved verbatim
 - OCR dependency: `tesserocr` + tesseract data (`eng`, `rus`) — looked up in
   `$TESSDATA_PREFIX`, `./tessdata`, `~/.local/share/tessdata`,
-  `/usr/share/tessdata`; graceful image-only fallback if absent.
-- Tested on `input/history5grade-page-002/003/004.png` (cover, copyright and
-  first content page of a Russian history textbook): output visually identical
-  to the scans, Cyrillic text selectable in both PyMuPDF and poppler (`pdftotext`).
-- `.gitignore`: added `tessdata/`.
+  `/usr/share/tessdata`; graceful image-only fallback if absent
+- `.gitignore`: added `tessdata/`
+
+**Known limitations** (OCR-bound, not pipeline bugs): ~150 dpi scans produce
+isolated Cyrillic misrecognitions (и/ш, е/в) and a few wrong digits
+(2023→2028); the TOC page (`…-004`) loses a handful of words whose
+dotted-leader lines confuse tesseract, and a few low-confidence tokens
+("RTE", "a") render as-is.
 
 ## 2026-12-15 — PDF conversion pipeline (initial)
 
